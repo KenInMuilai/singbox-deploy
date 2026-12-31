@@ -129,6 +129,7 @@ select_protocols() {
     echo "3) TUIC"
     echo "4) VLESS Reality"
     echo "5) AnyTLS Reality"
+    echo "6) VLESS+WS (无 TLS)"
     echo ""
     echo "请输入要部署的协议编号(多个用空格分隔,如: 1 2 4):"
     read -r protocol_input
@@ -139,6 +140,7 @@ select_protocols() {
     ENABLE_TUIC=false
     ENABLE_REALITY=false
     ENABLE_ANYTLS=false
+    ENABLE_VLESS_WS=false
     
     for num in $protocol_input; do
         case "$num" in
@@ -147,11 +149,12 @@ select_protocols() {
             3) ENABLE_TUIC=true ;;
             4) ENABLE_REALITY=true ;;
             5) ENABLE_ANYTLS=true ;;
+            6) ENABLE_VLESS_WS=true ;;
             *) warn "无效选项: $num" ;;
         esac
     done
     
-    if ! $ENABLE_SS && ! $ENABLE_HY2 && ! $ENABLE_TUIC && ! $ENABLE_REALITY && ! $ENABLE_ANYTLS; then
+    if ! $ENABLE_SS && ! $ENABLE_HY2 && ! $ENABLE_TUIC && ! $ENABLE_REALITY && ! $ENABLE_ANYTLS && ! $ENABLE_VLESS_WS; then
         err "未选择任何协议,退出安装"
         exit 1
     fi
@@ -164,6 +167,7 @@ ENABLE_HY2=$ENABLE_HY2
 ENABLE_TUIC=$ENABLE_TUIC
 ENABLE_REALITY=$ENABLE_REALITY
 ENABLE_ANYTLS=$ENABLE_ANYTLS
+ENABLE_VLESS_WS=$ENABLE_VLESS_WS
 EOF
     
     info "已选择协议:"
@@ -172,6 +176,7 @@ EOF
     $ENABLE_TUIC && echo "  - TUIC"
     $ENABLE_REALITY && echo "  - VLESS Reality"
     $ENABLE_ANYTLS && echo "  - AnyTLS Reality"
+    $ENABLE_VLESS_WS && echo "  - VLESS+WS (无 TLS)"
     
     # 导出为全局变量（确保后续脚本可以访问）
     export ENABLE_SS
@@ -179,6 +184,7 @@ EOF
     export ENABLE_TUIC
     export ENABLE_REALITY
     export ENABLE_ANYTLS
+    export ENABLE_VLESS_WS
 }
 
 # 创建配置目录
@@ -338,6 +344,25 @@ get_config() {
     info "AnyTLS Reality 端口: $PORT_ANYTLS"
     info "AnyTLS Reality 用户名: $ANYTLS_USER"
     info "AnyTLS Reality 密码已自动生成"
+    fi
+
+    if $ENABLE_VLESS_WS; then
+        info "=== 配置 VLESS+WS (无 TLS) ==="
+        if [ -n "${SINGBOX_PORT_VLESS_WS:-}" ]; then
+            PORT_VLESS_WS="$SINGBOX_PORT_VLESS_WS"
+        else
+            read -p "请输入 VLESS+WS 端口(留空则随机 10000-60000): " USER_PORT_VLESS_WS
+            PORT_VLESS_WS="${USER_PORT_VLESS_WS:-$(rand_port)}"
+        fi
+        UUID_VLESS_WS=$(rand_uuid)
+        if [ -n "${SINGBOX_WS_PATH:-}" ]; then
+            WS_PATH="$SINGBOX_WS_PATH"
+        else
+            WS_PATH="/$(openssl rand -hex 8)"
+        fi
+        info "VLESS+WS 端口: $PORT_VLESS_WS"
+        info "VLESS+WS 路径: $WS_PATH"
+        info "VLESS+WS UUID 已自动生成"
     fi
 
     info "配置完成，继续安装..."
@@ -628,6 +653,31 @@ INBOUND_ANYTLS
     need_comma=true
     fi
 
+    if $ENABLE_VLESS_WS; then
+        $need_comma && echo "," >> "$TEMP_INBOUNDS"
+        cat >> "$TEMP_INBOUNDS" <<'INBOUND_VLESS_WS'
+    {
+      "type": "vless",
+      "tag": "vless-ws-in",
+      "listen": "::",
+      "listen_port": PORT_VLESS_WS_PLACEHOLDER,
+      "users": [
+        {
+          "uuid": "UUID_VLESS_WS_PLACEHOLDER"
+        }
+      ],
+      "transport": {
+        "type": "ws",
+        "path": "WS_PATH_PLACEHOLDER"
+      }
+    }
+INBOUND_VLESS_WS
+        sed -i "s|PORT_VLESS_WS_PLACEHOLDER|$PORT_VLESS_WS|g" "$TEMP_INBOUNDS"
+        sed -i "s|UUID_VLESS_WS_PLACEHOLDER|$UUID_VLESS_WS|g" "$TEMP_INBOUNDS"
+        sed -i "s|WS_PATH_PLACEHOLDER|$WS_PATH|g" "$TEMP_INBOUNDS"
+        need_comma=true
+    fi
+
     # 生成最终配置
     cat > "$CONFIG_PATH" <<'CONFIG_HEAD'
 {
@@ -670,6 +720,7 @@ ENABLE_HY2=$ENABLE_HY2
 ENABLE_TUIC=$ENABLE_TUIC
 ENABLE_REALITY=$ENABLE_REALITY
 ENABLE_ANYTLS=$ENABLE_ANYTLS
+ENABLE_VLESS_WS=$ENABLE_VLESS_WS
 CACHEEOF
 
     $ENABLE_SS && cat >> /etc/sing-box/.config_cache <<CACHEEOF
@@ -702,6 +753,12 @@ CACHEEOF
 ANYTLS_PORT=$PORT_ANYTLS
 ANYTLS_USER=$ANYTLS_USER
 ANYTLS_PSK=$ANYTLS_PSK
+CACHEEOF
+
+    $ENABLE_VLESS_WS && cat >> /etc/sing-box/.config_cache <<CACHEEOF
+VLESS_WS_PORT=$PORT_VLESS_WS
+VLESS_WS_UUID=$UUID_VLESS_WS
+VLESS_WS_PATH=$WS_PATH
 CACHEEOF
 
     # 全局写入 CUSTOM_IP（哪怕为空也写）
@@ -886,6 +943,13 @@ generate_uris() {
         echo "anytls://${anytls_pass_encoded}@${host}:${PORT_ANYTLS}/?security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#anytls${suffix}"
         echo ""
     fi
+
+    if $ENABLE_VLESS_WS; then
+        ws_path_encoded=$(printf "%s" "$WS_PATH" | sed 's/\//%2F/g')
+        echo "=== VLESS+WS (无 TLS) ==="
+        echo "vless://${UUID_VLESS_WS}@${host}:${PORT_VLESS_WS}?encryption=none&security=none&type=ws&path=${ws_path_encoded}&host=${host}#vless-ws${suffix}"
+        echo ""
+    fi
 }
 
 # -----------------------
@@ -901,6 +965,7 @@ $ENABLE_HY2 && echo "   HY2 端口: $PORT_HY2 | 密码: $PSK_HY2"
 $ENABLE_TUIC && echo "   TUIC 端口: $PORT_TUIC | UUID: $UUID_TUIC | 密码: $PSK_TUIC"
 $ENABLE_REALITY && echo "   Reality 端口: $PORT_REALITY | UUID: $UUID"
 $ENABLE_ANYTLS && echo "   AnyTLS 端口: $PORT_ANYTLS | 用户: $ANYTLS_USER | 密码: $ANYTLS_PSK"
+$ENABLE_VLESS_WS && echo "   VLESS+WS 端口: $PORT_VLESS_WS | UUID: $UUID_VLESS_WS | 路径: $WS_PATH"
 echo "   服务器: $PUB_IP"
 echo "   Reality server_name(SNI): ${REALITY_SNI:-addons.mozilla.org}"
 echo ""
@@ -1017,6 +1082,7 @@ read_config() {
     # 确保有默认值
     REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
     ENABLE_ANYTLS="${ENABLE_ANYTLS:-false}"
+    ENABLE_VLESS_WS="${ENABLE_VLESS_WS:-false}"
     CUSTOM_IP="${CUSTOM_IP:-}"
 
     # 读取各协议配置
@@ -1050,17 +1116,25 @@ fi
 
 # VLESS Reality 专属参数
 if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-    REALITY_PORT=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+    REALITY_PORT=$(jq -r '.inbounds[] | select(.type=="vless" and .tag=="vless-in") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
 
-    REALITY_UUID=$(jq -r '.inbounds[] | select(.type=="vless") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
+    REALITY_UUID=$(jq -r '.inbounds[] | select(.type=="vless" and .tag=="vless-in") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
 
-    REALITY_PK=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
+    REALITY_PK=$(jq -r '.inbounds[] | select(.type=="vless" and .tag=="vless-in") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
 fi
 
 if [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
     ANYTLS_PORT=$(jq -r '.inbounds[] | select(.type=="anytls") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
     ANYTLS_USER=$(jq -r '.inbounds[] | select(.type=="anytls") | .users[0].name // empty' "$CONFIG_PATH" | head -n1)
     ANYTLS_PSK=$(jq -r '.inbounds[] | select(.type=="anytls") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
+fi
+
+if [ "${ENABLE_VLESS_WS:-false}" = "true" ]; then
+    VLESS_WS_PORT=$(jq -r '.inbounds[] | select(.type=="vless" and .tag=="vless-ws-in") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
+    VLESS_WS_UUID=$(jq -r '.inbounds[] | select(.type=="vless" and .tag=="vless-ws-in") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
+    VLESS_WS_PATH=$(jq -r '.inbounds[] | select(.type=="vless" and .tag=="vless-ws-in") | .transport.path // empty' "$CONFIG_PATH" | head -n1)
+    # 兜底: config 里读不到时用缓存值
+    VLESS_WS_PATH="${VLESS_WS_PATH:-${WS_PATH:-}}"
 fi
 }
 
@@ -1127,6 +1201,13 @@ generate_uris() {
         anytls_pass_encoded=$(url_encode "$ANYTLS_PSK")
         echo "=== AnyTLS Reality ===" >> "$URI_FILE"
         echo "anytls://${anytls_pass_encoded}@${PUBLIC_IP}:${ANYTLS_PORT}/?security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#anytls${node_suffix}" >> "$URI_FILE"
+        echo "" >> "$URI_FILE"
+    fi
+
+    if [ "${ENABLE_VLESS_WS:-false}" = "true" ]; then
+        ws_path_encoded=$(printf "%s" "$VLESS_WS_PATH" | sed 's/\//%2F/g')
+        echo "=== VLESS+WS (无 TLS) ===" >> "$URI_FILE"
+        echo "vless://${VLESS_WS_UUID}@${PUBLIC_IP}:${VLESS_WS_PORT}?encryption=none&security=none&type=ws&path=${ws_path_encoded}&host=${PUBLIC_IP}#vless-ws${node_suffix}" >> "$URI_FILE"
         echo "" >> "$URI_FILE"
     fi
 
@@ -1265,7 +1346,7 @@ action_reset_reality() {
     cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
     
     jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="vless" then .listen_port = $port else . end)
+    .inbounds |= map(if .type=="vless" and .tag=="vless-in" then .listen_port = $port else . end)
     ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
     
     info "已启动服务并更新 Vless Reality 端口: $new_port"
@@ -1296,6 +1377,33 @@ action_reset_anytls() {
     ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
 
     info "已启动服务并更新 AnyTLS Reality 端口: $new_port"
+    service_start || warn "启动服务失败"
+    sleep 1
+    generate_uris || warn "生成 URI 失败"
+}
+
+# 重置VLESS+WS端口
+action_reset_vless_ws() {
+    read_config || return 1
+
+    if [ "${ENABLE_VLESS_WS:-false}" != "true" ]; then
+        err "VLESS+WS 协议未启用"
+        return 1
+    fi
+
+    read -p "输入新的 VLESS+WS 端口(回车保持 $VLESS_WS_PORT): " new_port
+    new_port="${new_port:-$VLESS_WS_PORT}"
+
+    info "正在停止服务..."
+    service_stop || warn "停止服务失败"
+
+    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
+
+    jq --argjson port "$new_port" '
+    .inbounds |= map(if .type=="vless" and .tag=="vless-ws-in" then .listen_port = $port else . end)
+    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+
+    info "已启动服务并更新 VLESS+WS 端口: $new_port"
     service_start || warn "启动服务失败"
     sleep 1
     generate_uris || warn "生成 URI 失败"
@@ -1622,6 +1730,12 @@ MENU
         option=$((option + 1))
     fi
 
+    if [ "${ENABLE_VLESS_WS:-false}" = "true" ]; then
+        echo "$option) 重置 VLESS+WS 端口"
+        MENU_MAP[$option]="reset_vless_ws"
+        option=$((option + 1))
+    fi
+
     # 固定功能选项
     MENU_MAP[$option]="start"
     echo "$option) 启动服务"
@@ -1680,6 +1794,7 @@ while true; do
                 reset_tuic) action_reset_tuic ;;
                 reset_reality) action_reset_reality ;;
                 reset_anytls) action_reset_anytls ;;
+                reset_vless_ws) action_reset_vless_ws ;;
                 start) service_start && info "已启动" ;;
                 stop) service_stop && info "已停止" ;;
                 restart) service_restart && info "已重启" ;;
